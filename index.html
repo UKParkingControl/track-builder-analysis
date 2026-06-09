@@ -1,0 +1,1597 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>eCam v2 — TrackBuilderService Analysis</title>
+<meta name="description" content="Reverse-engineered analysis of the eCam v2 TrackBuilder pipeline: build, merge, enrich, persistence, queues, review, and transfer." />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<style>
+/* ============ Design tokens (Minimalism / Swiss) ============ */
+:root {
+  --primary: #3B82F6;
+  --primary-soft: #60A5FA;
+  --cta: #F97316;
+  --bg: #F8FAFC;
+  --bg-elev: #FFFFFF;
+  --bg-code: #F1F5F9;
+  --text: #1E293B;
+  --text-muted: #475569;
+  --text-faint: #64748B;
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --sidebar-bg: #FFFFFF;
+  --table-head: #F1F5F9;
+  --table-zebra: #F8FAFC;
+  --success: #16A34A;
+  --warn: #D97706;
+  --danger: #DC2626;
+  --critical: #B91C1C;
+  --shadow: 0 1px 3px rgba(15,23,42,.08), 0 1px 2px rgba(15,23,42,.04);
+  --shadow-lg: 0 10px 30px rgba(15,23,42,.10);
+  --radius: 10px;
+  --sidebar-w: 312px;
+  --maxw: 980px;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: 'IBM Plex Sans', system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+[data-theme="dark"] {
+  --primary: #60A5FA;
+  --primary-soft: #93C5FD;
+  --cta: #FB923C;
+  --bg: #0B1120;
+  --bg-elev: #111827;
+  --bg-code: #0F172A;
+  --text: #E5E9F0;
+  --text-muted: #B6C0D0;
+  --text-faint: #8896AB;
+  --border: #1E293B;
+  --border-strong: #334155;
+  --sidebar-bg: #0E1626;
+  --table-head: #161F33;
+  --table-zebra: #0F1729;
+  --success: #4ADE80;
+  --warn: #FBBF24;
+  --danger: #F87171;
+  --critical: #FCA5A5;
+  --shadow: 0 1px 3px rgba(0,0,0,.4);
+  --shadow-lg: 0 14px 40px rgba(0,0,0,.5);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 84px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *,*::before,*::after { transition: none !important; animation: none !important; } }
+body {
+  margin: 0;
+  font-family: var(--sans);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.65;
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+  transition: background .25s ease, color .25s ease;
+}
+
+/* ============ Top bar ============ */
+.topbar {
+  position: sticky; top: 0; z-index: 50;
+  display: flex; align-items: center; gap: 14px;
+  height: 60px; padding: 0 20px;
+  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -.01em; }
+.topbar .brand .logo {
+  width: 28px; height: 28px; border-radius: 7px;
+  background: linear-gradient(135deg, var(--primary), var(--primary-soft));
+  display: grid; place-items: center; color: #fff; flex: 0 0 auto;
+}
+.topbar .brand .sub { color: var(--text-faint); font-weight: 400; font-size: 13px; }
+.topbar .spacer { flex: 1; }
+.icon-btn {
+  width: 40px; height: 40px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg-elev); color: var(--text); cursor: pointer;
+  display: grid; place-items: center; transition: background .2s, border-color .2s;
+}
+.icon-btn:hover { background: var(--bg-code); border-color: var(--border-strong); }
+.icon-btn svg { width: 20px; height: 20px; }
+.menu-btn { display: none; }
+.progress { position: fixed; top: 0; left: 0; height: 3px; background: var(--primary); width: 0; z-index: 60; transition: width .1s linear; }
+
+/* ============ Layout ============ */
+.layout { display: flex; align-items: flex-start; }
+.sidebar {
+  position: sticky; top: 60px;
+  width: var(--sidebar-w); flex: 0 0 var(--sidebar-w);
+  height: calc(100vh - 60px); overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  padding: 18px 14px 60px;
+}
+.sidebar .search-wrap { position: relative; margin-bottom: 14px; }
+.sidebar input.search {
+  width: 100%; padding: 9px 12px 9px 34px; font-family: var(--sans); font-size: 14px;
+  border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg);
+  color: var(--text);
+}
+.sidebar input.search:focus { outline: 2px solid var(--primary); outline-offset: 1px; border-color: var(--primary); }
+.sidebar .search-wrap svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); width: 17px; height: 17px; color: var(--text-faint); }
+.nav-title { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-faint); font-weight: 600; padding: 6px 10px; }
+.sidebar nav a {
+  display: block; padding: 6px 10px; border-radius: 7px;
+  color: var(--text-muted); text-decoration: none; font-size: 13.5px;
+  border-left: 2px solid transparent; transition: background .15s, color .15s;
+}
+.sidebar nav a .num { color: var(--text-faint); font-variant-numeric: tabular-nums; font-family: var(--mono); font-size: 11.5px; margin-right: 7px; }
+.sidebar nav a:hover { background: var(--bg-code); color: var(--text); }
+.sidebar nav a.active { background: color-mix(in srgb, var(--primary) 12%, transparent); color: var(--primary); border-left-color: var(--primary); font-weight: 500; }
+.sidebar nav a.hidden { display: none; }
+
+.content { flex: 1; min-width: 0; padding: 40px clamp(20px, 5vw, 64px) 120px; }
+.container { max-width: var(--maxw); margin: 0 auto; }
+
+/* ============ Hero ============ */
+.hero { margin-bottom: 40px; padding-bottom: 28px; border-bottom: 1px solid var(--border); }
+.hero .eyebrow { font-family: var(--mono); color: var(--primary); font-size: 13px; font-weight: 500; letter-spacing: .02em; }
+.hero h1 { font-size: clamp(28px, 4vw, 42px); line-height: 1.12; letter-spacing: -.02em; margin: 10px 0 14px; font-weight: 700; }
+.hero p { color: var(--text-muted); font-size: 17px; max-width: 70ch; margin: 0; }
+.badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.badge { font-family: var(--mono); font-size: 12px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--text-muted); }
+.badge.warn { border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); color: var(--warn); }
+
+/* ============ Headings & sections ============ */
+section { scroll-margin-top: 84px; padding-top: 26px; }
+section > h2 {
+  font-size: 25px; letter-spacing: -.015em; margin: 28px 0 6px; font-weight: 650; line-height: 1.2;
+  display: flex; align-items: baseline; gap: 12px;
+}
+section > h2 .h-num { font-family: var(--mono); font-size: 15px; color: var(--primary); font-weight: 600; flex: 0 0 auto; }
+.section-rule { height: 1px; background: var(--border); border: 0; margin: 0 0 18px; }
+h3 { font-size: 18.5px; margin: 30px 0 8px; font-weight: 600; letter-spacing: -.01em; }
+h4 { font-size: 15.5px; margin: 22px 0 6px; font-weight: 600; color: var(--text); }
+p { margin: 12px 0; max-width: 75ch; }
+ul, ol { max-width: 75ch; padding-left: 22px; }
+li { margin: 5px 0; }
+li::marker { color: var(--text-faint); }
+a.inline { color: var(--primary); text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--primary) 40%, transparent); }
+a.inline:hover { border-bottom-color: var(--primary); }
+strong { font-weight: 600; }
+
+/* ============ Code & inline ============ */
+code {
+  font-family: var(--mono); font-size: .86em; background: var(--bg-code);
+  padding: .12em .4em; border-radius: 5px; border: 1px solid var(--border);
+  color: var(--text); word-break: break-word;
+}
+pre {
+  font-family: var(--mono); font-size: 13px; line-height: 1.6;
+  background: var(--bg-code); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px 18px; overflow-x: auto;
+  margin: 16px 0; box-shadow: var(--shadow);
+}
+pre code { background: none; border: 0; padding: 0; font-size: inherit; color: var(--text); white-space: pre; }
+pre.code-label { position: relative; }
+pre[data-lang]::before {
+  content: attr(data-lang); position: absolute; top: 0; right: 0;
+  font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--text-faint); background: var(--border); padding: 3px 9px;
+  border-bottom-left-radius: 7px; border-top-right-radius: var(--radius);
+}
+
+/* ============ Tables ============ */
+.table-wrap { overflow-x: auto; margin: 18px 0; border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; min-width: 480px; }
+thead th {
+  background: var(--table-head); text-align: left; font-weight: 600; color: var(--text);
+  padding: 11px 14px; border-bottom: 1px solid var(--border-strong); white-space: nowrap;
+}
+tbody td { padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; color: var(--text-muted); }
+tbody tr:nth-child(even) { background: var(--table-zebra); }
+tbody tr:last-child td { border-bottom: 0; }
+tbody td:first-child { color: var(--text); font-weight: 500; }
+td code, th code { font-size: 12.5px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* risk pills */
+.pill { display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill.low { color: var(--success); background: color-mix(in srgb, var(--success) 15%, transparent); }
+.pill.medium { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.pill.high { color: var(--danger); background: color-mix(in srgb, var(--danger) 15%, transparent); }
+.pill.critical { color: var(--critical); background: color-mix(in srgb, var(--critical) 18%, transparent); border: 1px solid color-mix(in srgb, var(--critical) 40%, transparent); }
+
+/* ============ Callouts ============ */
+.callout {
+  display: flex; gap: 14px; padding: 14px 18px; border-radius: var(--radius);
+  margin: 18px 0; border: 1px solid var(--border); background: var(--bg-elev); box-shadow: var(--shadow);
+}
+.callout .ic { flex: 0 0 auto; width: 22px; height: 22px; margin-top: 2px; }
+.callout .ic svg { width: 22px; height: 22px; }
+.callout p { margin: 0; }
+.callout p + p { margin-top: 8px; }
+.callout.note { border-left: 3px solid var(--primary); }
+.callout.note .ic { color: var(--primary); }
+.callout.warn { border-left: 3px solid var(--warn); }
+.callout.warn .ic { color: var(--warn); }
+.callout.danger { border-left: 3px solid var(--danger); }
+.callout.danger .ic { color: var(--danger); }
+.callout .ct-title { font-weight: 600; display: block; margin-bottom: 2px; }
+
+/* ============ Diagram cards ============ */
+.diagram {
+  margin: 20px 0; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-elev); box-shadow: var(--shadow); overflow: hidden;
+}
+.diagram .dg-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 9px 14px; border-bottom: 1px solid var(--border); background: var(--table-head);
+  font-size: 12px; font-family: var(--mono); color: var(--text-faint); letter-spacing: .03em;
+}
+.diagram .mermaid { padding: 22px 16px; text-align: center; overflow-x: auto; }
+.diagram .zoom { cursor: pointer; color: var(--text-faint); border: 0; background: none; font-family: var(--mono); font-size: 11px; display: inline-flex; align-items: center; gap: 5px; }
+.diagram .zoom:hover { color: var(--primary); }
+
+/* ============ Misc ============ */
+.toc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin: 22px 0; }
+.toc-grid a { display: flex; gap: 12px; padding: 13px 16px; border: 1px solid var(--border); border-radius: var(--radius); text-decoration: none; color: var(--text); background: var(--bg-elev); transition: border-color .2s, transform .2s, box-shadow .2s; }
+.toc-grid a:hover { border-color: var(--primary); transform: translateY(-2px); box-shadow: var(--shadow-lg); }
+.toc-grid .n { font-family: var(--mono); color: var(--primary); font-weight: 600; font-size: 14px; flex: 0 0 auto; }
+.toc-grid .t { font-size: 14px; font-weight: 500; line-height: 1.35; }
+.toc-grid .t small { display: block; color: var(--text-faint); font-weight: 400; font-size: 12.5px; margin-top: 2px; }
+
+.backtotop { position: fixed; right: 22px; bottom: 22px; z-index: 40; opacity: 0; pointer-events: none; transition: opacity .25s; }
+.backtotop.show { opacity: 1; pointer-events: auto; }
+
+footer.docfoot { margin-top: 60px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--text-faint); font-size: 13px; }
+footer.docfoot ul { columns: 2; column-gap: 32px; font-family: var(--mono); font-size: 12px; }
+@media (max-width: 720px) { footer.docfoot ul { columns: 1; } }
+
+/* ============ Modal (diagram zoom) ============ */
+.modal { position: fixed; inset: 0; z-index: 100; background: rgba(2,6,23,.7); display: none; place-items: center; padding: 24px; }
+.modal.open { display: grid; }
+.modal .box { background: var(--bg-elev); border-radius: var(--radius); max-width: 95vw; max-height: 92vh; overflow: auto; padding: 24px; box-shadow: var(--shadow-lg); }
+.modal .box svg { max-width: none; }
+.modal .close { position: absolute; top: 18px; right: 18px; }
+
+/* ============ Responsive ============ */
+@media (max-width: 1024px) {
+  .menu-btn { display: grid; }
+  .sidebar {
+    position: fixed; top: 60px; left: 0; z-index: 45;
+    transform: translateX(-100%); transition: transform .25s ease;
+    box-shadow: var(--shadow-lg); width: min(86vw, 340px); flex-basis: auto;
+  }
+  .sidebar.open { transform: translateX(0); }
+  .scrim { position: fixed; inset: 60px 0 0 0; background: rgba(2,6,23,.45); z-index: 44; opacity: 0; pointer-events: none; transition: opacity .25s; }
+  .scrim.show { opacity: 1; pointer-events: auto; }
+}
+@media (max-width: 600px) {
+  body { font-size: 15px; }
+  .content { padding: 28px 18px 100px; }
+  .topbar .brand .sub { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<!-- ===================== Top bar ===================== -->
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Toggle navigation">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+  </button>
+  <div class="brand">
+    <span class="logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+    </span>
+    <span>eCam&nbsp;v2&nbsp;·&nbsp;TrackBuilder<span class="sub">&nbsp;&nbsp;Service Analysis</span></span>
+  </div>
+  <div class="spacer"></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode" title="Toggle dark / light">
+    <svg id="iconMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    <svg id="iconSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+  </button>
+</header>
+
+<div class="layout">
+  <!-- ===================== Sidebar ===================== -->
+  <aside class="sidebar" id="sidebar">
+    <div class="search-wrap">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input type="text" class="search" id="navSearch" placeholder="Filter sections…" aria-label="Filter navigation sections" />
+    </div>
+    <div class="nav-title">Contents</div>
+    <nav id="nav">
+      <a href="#scope"><span class="num">00</span>Status &amp; Scope</a>
+      <a href="#sec1"><span class="num">01</span>Executive Summary</a>
+      <a href="#sec2"><span class="num">02</span>High-Level Architecture</a>
+      <a href="#sec3"><span class="num">03</span>End-to-End Pipeline</a>
+      <a href="#sec4"><span class="num">04</span>Track Domain Model</a>
+      <a href="#sec5"><span class="num">05</span>Phase 1 — Build Tracks</a>
+      <a href="#sec6"><span class="num">06</span>Phase 1 Matching Algorithm</a>
+      <a href="#sec7"><span class="num">07</span>Phase 2 — Merge Fragments</a>
+      <a href="#sec8"><span class="num">08</span>Phase 2 Decision Tree</a>
+      <a href="#sec9"><span class="num">09</span>Phase 3 — Enrich Fields</a>
+      <a href="#sec10"><span class="num">10</span>Evidence Selection Logic</a>
+      <a href="#sec11"><span class="num">11</span>Track State Machine</a>
+      <a href="#sec12"><span class="num">12</span>DetectTrackCommand</a>
+      <a href="#sec13"><span class="num">13</span>Repository Layer</a>
+      <a href="#sec14"><span class="num">14</span>Database Impact</a>
+      <a href="#sec15"><span class="num">15</span>Performance Analysis</a>
+      <a href="#sec16"><span class="num">16</span>Hidden Assumptions</a>
+      <a href="#sec17"><span class="num">17</span>Failure Scenarios</a>
+      <a href="#sec18"><span class="num">18</span>Known Bugs &amp; Edge Cases</a>
+      <a href="#sec19"><span class="num">19</span>Refactoring Opportunities</a>
+      <a href="#sec20"><span class="num">20</span>Final Summary</a>
+      <a href="#evidence"><span class="num">★</span>Primary Code Evidence</a>
+    </nav>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <!-- ===================== Content ===================== -->
+  <main class="content">
+   <div class="container">
+
+    <!-- HERO -->
+    <div class="hero">
+      <div class="eyebrow">// reverse-engineered from the working tree</div>
+      <h1>eCam v2 TrackBuilderService Analysis</h1>
+      <p>How per-photo vehicle detections become parking-event tracks — the pure build / merge / enrich domain, <code>DetectTrackCommand</code> orchestration, deterministic and AI-assisted merging, persistence, queues, review, and transfer to potential contraventions.</p>
+      <div class="badges">
+        <span class="badge">20 sections</span>
+        <span class="badge">10 diagrams</span>
+        <span class="badge warn">⚠ current-tree caveats called out.</span>
+        <span class="badge">domain · command · repository</span>
+      </div>
+    </div>
+
+    <!-- ============ 00 STATUS & SCOPE ============ -->
+    <section id="scope">
+      <h2><span class="h-num">00</span> Document Status and Scope</h2>
+      <hr class="section-rule" />
+      <p>This document reverse-engineers the TrackBuilder pipeline from the current repository working tree. It covers the pure track-building domain, <code>DetectTrackCommand</code>, deterministic and AI-assisted merging, persistence, queues, review, and transfer to potential contraventions.</p>
+      <div class="callout warn">
+        <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
+        <div>
+          <span class="ct-title">Important current-tree caveat</span>
+          <p><code>DetectTrackCommand</code> currently has job creation, deletion of prior tracks, persistence, queue publication, and job completion <strong>commented out</strong>. In the current working tree it builds and logs tracks but does not persist them.</p>
+          <p><code>EcamPipelineModule</code> registers the detect command, but <code>QUEUE_RECEIVERS</code> is commented out. Queue consumers therefore do not start through this module.</p>
+          <p>Where this document describes the intended persisted lifecycle, it is based on the commented orchestration, repositories, receivers, views, tests, and downstream commands. Current executable behavior is called out separately.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 01 EXECUTIVE SUMMARY ============ -->
+    <section id="sec1">
+      <h2><span class="h-num">01</span> Executive Summary</h2>
+      <hr class="section-rule" />
+      <p><code>TrackBuilderService</code> converts per-photo vehicle detections into parking-event tracks. A track represents the system's best estimate that the same vehicle remained in approximately the same image location across multiple camera captures, within a configured geozone.</p>
+      <p>The service exists because individual AI detections are too granular for parking enforcement. Enforcement requires an event with an entry time, exit time, duration, geozone, grace-period decision, evidence photos, and a plate hypothesis. The builder creates that event in three phases:</p>
+      <ol>
+        <li><strong>Build:</strong> associate detections across frames using plate and bounding-box similarity.</li>
+        <li><strong>Merge:</strong> reconnect short fragments using time, position, and fuzzy plate rules.</li>
+        <li><strong>Enrich:</strong> calculate duration, overstay, evidence, and stable position.</li>
+      </ol>
+      <p><code>TrackBuilderService</code> is a domain facade. It has no database or queue dependencies. <code>DetectTrackCommand</code> performs the infrastructure work: loading photos and geozones, adapting database JSON into domain inputs, invoking the builder, classifying results, enriching evidence metadata, persisting tracks, and publishing overstays.</p>
+      <p>The implementation is functionally pure except for track UID generation: <code>generateTrackUid()</code> uses random bytes, so identical inputs do <strong>not</strong> produce byte-for-byte identical outputs.</p>
+    </section>
+
+    <!-- ============ 02 HIGH-LEVEL ARCHITECTURE ============ -->
+    <section id="sec2">
+      <h2><span class="h-num">02</span> High-Level Architecture</h2>
+      <hr class="section-rule" />
+      <div class="diagram">
+        <div class="dg-head"><span>flowchart · system architecture</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+flowchart LR
+    Trigger[HTTP or detect-track queue trigger]
+    Detect[DetectTrackCommand]
+    Photos[(dbo.CameraPhotos)]
+    Geozones[(vw_CameraGeozones / GeoZones)]
+    Exemptions[(ExemptionPeriods)]
+    Grace[GracePeriodServiceForDetectAdapter]
+    Builder[TrackBuilderService]
+    Build[Phase 1: buildTracks]
+    Merge[Phase 2: mergeTracks]
+    Enrich[Phase 3: enrichTracks]
+    Tracks[(dbo.Tracks)]
+    Jobs[(dbo.TrackProcessingJobs)]
+    PermitQ[Permit-check queue]
+    Permit[OverstayTrackProcessor]
+    ReviewQ[AI-review queue]
+    Human[Human review]
+    PCN[(PotentialContraventions)]
+    AIMerge[Optional AI merge pipeline]
+
+    Trigger --> Detect
+    Photos --> Detect
+    Geozones --> Detect
+    Exemptions --> Detect
+    Detect --> Grace
+    Detect --> Builder
+    Builder --> Build --> Merge --> Enrich
+    Enrich --> Detect
+    Detect -. intended write .-> Tracks
+    Detect -. intended job metrics .-> Jobs
+    Detect -. intended overstay publication .-> PermitQ
+    PermitQ --> Permit
+    Permit --> ReviewQ
+    ReviewQ --> Human
+    Human --> PCN
+    Tracks --> AIMerge
+    AIMerge --> Tracks
+        </div>
+      </div>
+
+      <h3>Architectural boundaries</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Layer</th><th>Responsibility</th></tr></thead>
+          <tbody>
+            <tr><td>Camera/photo ingestion</td><td>Produces <code>CameraPhotos</code> and <code>AiPlateDetectionResponse</code> JSON</td></tr>
+            <tr><td><code>PhotoDetectionRepository</code></td><td>Loads all photos for one camera business day in capture-time order</td></tr>
+            <tr><td><code>DetectTrackCommand</code></td><td>Orchestrates data loading, adaptation, building, persistence, and routing</td></tr>
+            <tr><td><code>TrackBuilderService</code></td><td>Pure-domain pipeline facade, except random UID generation</td></tr>
+            <tr><td><code>TrackRepository</code></td><td>Reads geozones and writes tracks/jobs; supports review, merge, and transfer</td></tr>
+            <tr><td>Pre-verification pipeline</td><td>Permit, DVLA, EV resolution, and AI-review dispatch</td></tr>
+            <tr><td>AI merge pipeline</td><td>Reconsiders persisted fragments using image evidence and an LLM</td></tr>
+            <tr><td>Human review and transfer</td><td>Approves/rejects tracks and creates <code>PotentialContraventions</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============ 03 END-TO-END PIPELINE ============ -->
+    <section id="sec3">
+      <h2><span class="h-num">03</span> End-to-End Pipeline</h2>
+      <hr class="section-rule" />
+      <h3>Intended lifecycle</h3>
+      <ol>
+        <li><code>EnqueueDetectTrackCommand</code> calculates a processing date in the configured business timezone.</li>
+        <li>It selects eligible Solar4G, PTZ, and SP111 cameras and publishes <code>{cameraId, processingDate}</code>.</li>
+        <li><code>DetectTrackReceiver</code> invokes <code>DetectTrackCommand.execute</code>.</li>
+        <li>The command loads geozones, operation configurations, camera timezone, all camera photos for the business day, and overlapping exemption periods.</li>
+        <li><code>AiPlateDetectionResponse</code> JSON is converted into frames and detections.</li>
+        <li>Grace-period configuration is resolved into explicit weekday/time windows.</li>
+        <li><code>TrackBuilderService</code> processes each <code>viewId</code> independently.</li>
+        <li>Built tracks are classified into Types 1-4 and converted to persistence shapes.</li>
+        <li>Tracks are batch-inserted into <code>dbo.Tracks</code>.</li>
+        <li>Overstay Types 1-3 are published to the permit-check queue.</li>
+        <li>The pre-verification pipeline may system-reject permit/EV-exempt tracks or dispatch them to AI review.</li>
+        <li>Human approval changes status to <code>verified</code> and attempts immediate transfer to a potential contravention.</li>
+      </ol>
+
+      <h3>Current working-tree lifecycle</h3>
+      <p>Steps 1-7 can be invoked through HTTP/command wiring. In <code>DetectTrackCommand</code>, steps 8-10 currently stop after conversion, sorting, and <code>console.log</code>; database writes and queue publication are commented out. Queue receiver registration is also commented out in <code>EcamPipelineModule</code>.</p>
+
+      <div class="diagram">
+        <div class="dg-head"><span>sequence · intended detect lifecycle</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+sequenceDiagram
+    participant Scheduler as Cron/External Scheduler
+    participant Enqueue as EnqueueDetectTrackCommand
+    participant DetectQ as Detect Queue
+    participant Receiver as DetectTrackReceiver
+    participant Command as DetectTrackCommand
+    participant PhotoRepo as PhotoDetectionRepository
+    participant TrackRepo as TrackRepository
+    participant ExRepo as ExemptionPeriodRepository
+    participant Grace as GracePeriod Adapter
+    participant Builder as TrackBuilderService
+    participant DB as MSSQL
+    participant PermitQ as Permit Queue
+
+    Scheduler->>Enqueue: execute()
+    Enqueue->>DetectQ: cameraId + processingDate
+    DetectQ->>Receiver: message
+    Receiver->>Command: execute(cameraId, date)
+    Command->>TrackRepo: getGeozonesWithConfigsForCamera()
+    TrackRepo->>DB: query camera/geozone/config data
+    Command->>PhotoRepo: findAllPhotosForCameraDate()
+    PhotoRepo->>DB: ordered CameraPhotos query
+    Command->>ExRepo: findOverlappingForCamera()
+    ExRepo->>DB: exemption query
+    Command->>Grace: resolveGracePeriodWindows()
+    Command->>Builder: build(frames, geozones, config, exemptions, timezone)
+    Builder-->>Command: BuiltTrack[]
+    Command->>Command: classify and enrich evidence
+    Command--xDB: batchSaveTracks() currently commented out
+    Command--xPermitQ: publish overstay Types 1-3 currently commented out
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 04 TRACK DOMAIN MODEL ============ -->
+    <section id="sec4">
+      <h2><span class="h-num">04</span> Track Domain Model</h2>
+      <hr class="section-rule" />
+      <h3>Model layers</h3>
+      <p>The code has three related but distinct models:</p>
+      <ol>
+        <li><strong>Domain <code>Track</code> / <code>BuiltTrack</code>:</strong> in-memory output of the builder.</li>
+        <li><strong>Persistence <code>TrackShape</code>:</strong> camel-case mapping of <code>dbo.Tracks</code>.</li>
+        <li><strong>API DTOs:</strong> query-specific views that add image URLs, PCN data, and review information.</li>
+      </ol>
+      <p>There is no standalone <code>TrackFrame</code> class or <code>TrackFrames</code> table. A frame is an input <code>Frame</code>; track-to-frame membership is stored positionally in the parallel <code>PhotoIds</code> and <code>AllBboxes</code> JSON arrays.</p>
+      <p>There is no <code>TrackOutcome</code> type in the builder. Track status represents track workflow state; PCN <code>OutCome</code> is a separate, downstream concept from <code>PotentialContraventions</code>.</p>
+
+      <h3>Core input types</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Type/field</th><th>Meaning</th><th>Source</th><th>Population</th></tr></thead>
+          <tbody>
+            <tr><td><code>Frame.photoId</code></td><td>Database camera-photo identifier</td><td><code>CameraPhotos.Id</code></td><td>Repository query</td></tr>
+            <tr><td><code>Frame.viewId</code></td><td>PTZ view partition; missing becomes sentinel <code>0</code></td><td><code>CameraPhotos.ViewId</code></td><td>Repository query</td></tr>
+            <tr><td><code>Frame.capturedAt</code></td><td>Capture timestamp interpreted as UTC</td><td><code>CameraPhotos.CaptureAt</code></td><td>Repository parser</td></tr>
+            <tr><td><code>Frame.detections</code></td><td>Vehicle/plate observations in this image</td><td>AI JSON <code>plates[]</code></td><td><code>convertToFrames</code></td></tr>
+            <tr><td><code>VehicleDetection.bbox</code></td><td>Vehicle box, or plate box fallback</td><td><code>car.warpedBox</code> / plate <code>warpedBox</code></td><td><code>convertToFrames</code></td></tr>
+            <tr><td><code>plateBbox</code></td><td>Plate rectangle</td><td>detection <code>warpedBox</code></td><td><code>convertToFrames</code></td></tr>
+            <tr><td><code>plateText</code></td><td>OCR text or null</td><td>detection <code>text</code></td><td><code>"NaN"</code> becomes null</td></tr>
+            <tr><td><code>plateConfidence</code></td><td>OCR confidence</td><td><code>confidence[0]</code></td><td>No explicit input-scale validation</td></tr>
+            <tr><td><code>Geozone.polygon</code></td><td>Image-coordinate enforcement area</td><td><code>vw_CameraGeozones.Coordinates</code></td><td>JSON parse</td></tr>
+            <tr><td><code>gracePeriodWindows</code></td><td>Enforceable weekday/time segments</td><td>operation config JSON</td><td>Grace adapter</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Domain <code>Track</code> and <code>BuiltTrack</code></h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Field</th><th>Meaning</th><th>Source/calculation</th><th>Updated</th></tr></thead>
+          <tbody>
+            <tr><td><code>trackUid</code></td><td>External 16-character track identity</td><td>8 random bytes as uppercase hex</td><td>Preserved through deterministic merge</td></tr>
+            <tr><td><code>viewId</code></td><td>PTZ partition</td><td>Stamped by facade after enrichment</td><td>Never changed later</td></tr>
+            <tr><td><code>geozoneId</code></td><td>Selected enforcement geozone</td><td>First matching zone; re-evaluated after merge</td><td>Merge may replace it</td></tr>
+            <tr><td><code>status</code></td><td><code>parked</code>, <code>in_geozone</code>, or <code>overstay</code></td><td>Build and enrichment rules</td><td>Recalculated after merge</td></tr>
+            <tr><td><code>firstBbox</code></td><td>First vehicle observation</td><td>First detection</td><td>Preserved from earliest fragment</td></tr>
+            <tr><td><code>lastBbox</code></td><td>Last vehicle observation</td><td>Latest matched detection</td><td>Preserved from latest fragment</td></tr>
+            <tr><td><code>lastPlateBbox</code></td><td>Most recent non-null plate box</td><td>Detection updates</td><td>Used by plate-first matching</td></tr>
+            <tr><td><code>lastPlateText</code></td><td>Most recent non-null raw OCR</td><td>Detection updates</td><td>Used as fallback consistency input</td></tr>
+            <tr><td><code>allBboxes</code></td><td>One vehicle box per <code>photoIds</code> element</td><td>Appended during build/merge</td><td>Must remain positionally aligned</td></tr>
+            <tr><td><code>firstSeen</code></td><td>First observation time</td><td>First matched frame</td><td>Earliest fragment after merge</td></tr>
+            <tr><td><code>lastSeen</code></td><td>Last observation time</td><td>Last matched frame</td><td>Latest fragment after merge</td></tr>
+            <tr><td><code>overstayAt</code></td><td>Enforcement-window overlap start plus grace</td><td>Phase 3</td><td>Cleared for exemptions</td></tr>
+            <tr><td><code>photoIds</code></td><td>Ordered photos containing this vehicle</td><td>Build/merge observations</td><td>Deduplicated during merge</td></tr>
+            <tr><td><code>plateNumber</code></td><td>Canonical normalized OCR hypothesis</td><td>Confidence-weighted exact-text vote</td><td>First non-null fragment after merge</td></tr>
+            <tr><td><code>plateConfidence</code></td><td>Confidence for winning plate</td><td>Average confidence, usually scaled to 0-100</td><td>Copied from selected fragment after merge</td></tr>
+            <tr><td><code>gracePeriodWindows</code></td><td>Rules attached to selected geozone</td><td>Geozone configuration</td><td>Replaced if merge selects another zone</td></tr>
+            <tr><td><code>geozoneDetectionSource</code></td><td>Strongest zone evidence source</td><td><code>plate_box</code> &gt; center &gt; bottom-center</td><td>Upgraded across observations/fragments</td></tr>
+            <tr><td><code>durationSeconds</code></td><td>Wall-clock span</td><td>floor(<code>lastSeen-firstSeen</code>)</td><td>Phase 3</td></tr>
+            <tr><td><code>imageCount</code></td><td>Observation count</td><td><code>photoIds.length</code></td><td>Phase 3</td></tr>
+            <tr><td><code>overstaySeconds</code></td><td>Time from <code>overstayAt</code> to <code>lastSeen</code></td><td>Phase 3</td><td>Null if not overstay/exempt</td></tr>
+            <tr><td><code>evidencePhotoIds</code></td><td>Entry/grace/exit references</td><td>Phase 3; replaced by command chronology logic</td><td>Enriched before persistence</td></tr>
+            <tr><td><code>stableCenterX/Y</code></td><td>Median-based stable box center</td><td>Median center/size of all boxes</td><td>Phase 3</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Track shape, evidence, type, status, and outcome</h3>
+      <ul>
+        <li><strong>TrackShape:</strong> complete persistence record, including builder fields plus permit, vehicle, AI, human-review, merge, and transfer audit fields.</li>
+        <li><strong>TrackEvidence:</strong> not a named class. Persisted evidence records contain <code>photoId</code>, <code>type</code>, <code>vehicleBbox</code>, <code>plateBbox</code>, and <code>plateText</code>.</li>
+        <li><strong>TrackType:</strong> represented by <code>ClassificationType</code>:
+          <ul>
+            <li>Type 1: plate exists and zone matched by plate box.</li>
+            <li>Type 2: plate exists and zone matched by vehicle center/bottom-center.</li>
+            <li>Type 3: no plate and a vehicle/plate-box spatial zone signal exists.</li>
+            <li>Type 4: no geozone signal.</li>
+          </ul>
+        </li>
+        <li><strong>TrackStatus:</strong> build statuses plus workflow statuses such as <code>overstay</code>, <code>system_rejected</code>, <code>verified</code>, <code>rejected</code>, and <code>merged</code>. <code>transferred</code> is declared in an enum but transfer primarily records IDs/timestamps rather than changing status in the application command.</li>
+        <li><strong>TrackOutcome:</strong> no independent builder outcome. PCN outcome is joined from downstream contravention tables.</li>
+      </ul>
+
+      <div class="diagram">
+        <div class="dg-head"><span>ER · track / photo / geozone relationships</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+erDiagram
+    CAMERAS ||--o{ CAMERA_PHOTOS : captures
+    CAMERAS ||--o{ GEOZONES : configures
+    CAMERAS ||--o{ TRACK_PROCESSING_JOBS : processes
+    TRACK_PROCESSING_JOBS ||--o{ TRACKS : creates
+    GEOZONES ||--o{ TRACKS : classifies
+    TRACKS o|--o{ TRACKS : "merged into"
+    TRACKS o|--o| POTENTIAL_CONTRAVENTIONS : transfers
+
+    CAMERA_PHOTOS {
+        int Id PK
+        int CameraId
+        int ViewId
+        datetime CaptureAt
+        nvarchar AiPlateDetectionResponse
+        nvarchar BlobName
+    }
+    TRACKS {
+        int Id PK
+        string TrackUid UK
+        int CameraId
+        int GeozoneId
+        int ZoneId
+        int JobId
+        string Status
+        datetime FirstSeen
+        datetime LastSeen
+        datetime OverstayAt
+        nvarchar PhotoIds
+        nvarchar AllBboxes
+        nvarchar EvidencePhotoIds
+        string PlateNumber
+        int ClassificationType
+        int MergedTrackId FK
+        int TransferredPotentialContraventionId
+    }
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 05 PHASE 1 BUILD ============ -->
+    <section id="sec5">
+      <h2><span class="h-num">05</span> Phase 1 — Build Tracks From Frames</h2>
+      <hr class="section-rule" />
+      <h3>Business purpose</h3>
+      <p>Phase 1 performs online multi-object association over a sequence of camera images. It assumes a parked vehicle's image position changes little between captures and that plate evidence, when available, is a stronger identity signal than the whole-vehicle box.</p>
+
+      <h3>What is a frame?</h3>
+      <p>A frame is one <code>CameraPhotos</code> row. Frames with no AI response or no valid boxes are still included with zero detections. This matters because gap tolerance is measured in <strong>frames</strong>, not elapsed time.</p>
+
+      <h3>Processing behavior</h3>
+      <ol>
+        <li>Frames are consumed in the order supplied. The repository orders by <code>CaptureAt ASC</code>; the builder does not sort.</li>
+        <li>Each detection is tested against geozones, first by plate-box corners and then by vehicle center/bottom-center plus at least 10% sampled overlap.</li>
+        <li>The detection is matched against active tracks:
+          <ul><li>Stage 1: plate-first rules.</li><li>Stage 2: vehicle IoU fallback with an optional plate-contradiction veto.</li></ul>
+        </li>
+        <li>A matched track receives the new bbox/photo/time and plate vote.</li>
+        <li>An unmatched detection starts a track only if it matched a geozone.</li>
+        <li>Active tracks not matched anywhere in the frame increment <code>missedFrames</code>.</li>
+        <li>A track closes when <code>missedFrames &gt; gapTolerance</code>.</li>
+        <li>End-of-input closes all remaining tracks.</li>
+        <li>Tracks with fewer than two observations are discarded.</li>
+      </ol>
+
+      <div class="diagram">
+        <div class="dg-head"><span>flowchart · Phase 1 association loop</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+flowchart TD
+    A[Next frame in supplied order] --> B[Next detection]
+    B --> C[Evaluate first matching geozone]
+    C --> D{Plate bbox and text present?}
+    D -->|Yes| E[Scan active tracks in insertion order]
+    E --> F{Strong plate rule passes?}
+    F -->|Yes| M[Use first passing active track]
+    F -->|No| G[Vehicle IoU candidates >= threshold]
+    D -->|No| G
+    G --> H[Sort candidates by descending IoU]
+    H --> I{Strong plate contradiction?}
+    I -->|Yes| H
+    I -->|No| M
+    H -->|No candidate| J{Detection matched a geozone?}
+    J -->|Yes| K[Create active track]
+    J -->|No| L[Ignore detection]
+    M --> N[Append observation and plate vote]
+    K --> O[Mark track matched this frame]
+    N --> O
+    L --> P{More detections?}
+    O --> P
+    P -->|Yes| B
+    P -->|No| Q[Increment misses for unmatched active tracks]
+    Q --> R{missedFrames > tolerance?}
+    R -->|Yes| S[Finalize track]
+    R -->|No| T[Keep active]
+    S --> U{More frames?}
+    T --> U
+    U -->|Yes| A
+    U -->|No| V[Finalize all active tracks]
+    V --> W[Discard tracks with fewer than 2 photos]
+        </div>
+      </div>
+
+      <h3>Pseudocode</h3>
+      <pre data-lang="pseudocode"><code>active = insertion-ordered map
+completed = []
+
+for frame in input order:
+    matchedTrackIds = empty set
+
+    for detection in frame.detections:
+        zoneMatch = first geozone matching detection
+
+        track = first active track satisfying strong plate rules
+        if no track:
+            candidates = active tracks with vehicleIoU &gt;= threshold
+            sort candidates by IoU descending
+            track = first candidate not vetoed by contradictory plate evidence
+
+        if track exists:
+            append detection, photoId, time, and plate vote
+            matchedTrackIds.add(track.id)
+        else if zoneMatch exists:
+            track = create random-UID active track
+            matchedTrackIds.add(track.id)
+
+    for track in active:
+        if track.id not in matchedTrackIds:
+            track.missedFrames += 1
+            if track.missedFrames &gt; gapTolerance:
+                completed.add(finalize(track))
+                remove track
+        else:
+            track.missedFrames = 0
+
+finalize all remaining active tracks
+return completed tracks with at least two photoIds</code></pre>
+
+      <h3>Gaps, missing detections, and overlaps</h3>
+      <ul>
+        <li>A photo with no detections counts as one missed frame.</li>
+        <li>With default <code>gapTolerance=0</code>, one missed frame immediately closes a track.</li>
+        <li>The gap has no time limit in Phase 1. With tolerance greater than zero, a long real-time gap can be accepted if only a small number of frames occurred.</li>
+        <li>Multiple detections in one frame can currently match the same track. The code records only a set of matched track IDs; it does not exclude an already matched track from subsequent detections in that frame.</li>
+        <li>Duplicate use of one photo therefore can produce repeated <code>photoId</code> values and multiple bboxes in one track.</li>
+      </ul>
+    </section>
+
+    <!-- ============ 06 PHASE 1 MATCHING ALGORITHM ============ -->
+    <section id="sec6">
+      <h2><span class="h-num">06</span> Phase 1 Matching Algorithm</h2>
+      <hr class="section-rule" />
+      <h3>Geozone criteria</h3>
+      <p>For each geozone, in array order:</p>
+      <ol>
+        <li>Plate box matches if any plate-box corner is inside the polygon.</li>
+        <li>Otherwise estimate vehicle/polygon overlap with a 10x10 sample grid.</li>
+        <li>Vehicle center matches if inside and overlap ratio is at least <code>0.1</code>.</li>
+        <li>Otherwise vehicle bottom-center matches under the same overlap threshold.</li>
+      </ol>
+      <p>The first matching geozone wins. There is no best-overlap comparison.</p>
+
+      <h3>Plate-first continuity rules</h3>
+      <p>For detection plate box <code>D</code> and track's last plate box <code>T</code>:</p>
+      <pre data-lang="rules"><code>strongMatch =
+    plateIoU(D,T) &gt;= 0.7
+    OR (plateSimilarity &gt;= 0.7 AND plateIoU &gt;= 0.3)
+    OR (plateSimilarity == 1.0 AND plateIoU &gt;= 0.1 AND centerDistance &lt;= 32)</code></pre>
+      <p>Plate similarity is normalized Levenshtein similarity:</p>
+      <pre data-lang="formula"><code>similarity(a,b) = 1 - levenshteinDistance(a,b) / max(length(a), length(b))</code></pre>
+      <p>Euclidean center distance is:</p>
+      <pre data-lang="formula"><code>distance = sqrt((x2 - x1)^2 + (y2 - y1)^2)</code></pre>
+      <p>The first active track passing any rule is selected; candidates are not ranked by strongest plate evidence.</p>
+
+      <h3>Vehicle fallback</h3>
+      <p>Bounding-box intersection over union is:</p>
+      <pre data-lang="formula"><code>IoU(A,B) = intersectionArea(A,B) / (area(A) + area(B) - intersectionArea(A,B))</code></pre>
+      <p>Active tracks with <code>IoU &gt;= config.iouThreshold</code> are sorted by descending IoU. A candidate is vetoed only when both sides have plate boxes and:</p>
+      <pre data-lang="veto"><code>plateSimilarity &lt; 0.4 AND plateIoU &lt; 0.1</code></pre>
+
+      <h3>Plate voting</h3>
+      <p>Plate text is uppercased and stripped to <code>[A-Z0-9]</code>. Exact normalized strings accumulate confidence score and count. The candidate with the greatest total score becomes canonical. Similar OCR strings are not grouped during Phase 1 even though fuzzy-selection utilities exist.</p>
+
+      <h3>Complexity</h3>
+      <p>Let:</p>
+      <ul>
+        <li><code>F</code> = frames</li>
+        <li><code>D</code> = average detections per frame</li>
+        <li><code>A</code> = active tracks</li>
+        <li><code>G</code> = geozones</li>
+        <li><code>P</code> = average polygon vertices</li>
+      </ul>
+      <p>Approximate Phase 1 cost:</p>
+      <pre data-lang="complexity"><code>O(F * D * (G * (100 * P) + A * plateCost + A log A))</code></pre>
+      <p>The 100-point overlap sampler invokes point-in-polygon per sample. Vehicle candidates are also sorted per detection. Memory is <code>O(total matched observations + active tracks)</code>.</p>
+    </section>
+
+    <!-- ============ 07 PHASE 2 MERGE ============ -->
+    <section id="sec7">
+      <h2><span class="h-num">07</span> Phase 2 — Merge Fragmented Tracks</h2>
+      <hr class="section-rule" />
+      <h3>Why fragments occur</h3>
+      <p>Fragments are expected when:</p>
+      <ul>
+        <li>one or more photos have no detection;</li>
+        <li>default zero-frame gap tolerance closes a track immediately;</li>
+        <li>OCR disappears or changes;</li>
+        <li>bounding boxes move below the Phase 1 IoU threshold;</li>
+        <li>a vehicle is temporarily occluded;</li>
+        <li>camera PTZ framing or detection geometry shifts.</li>
+      </ul>
+
+      <h3>Deterministic merge rules</h3>
+      <p>Each track receives a median-based stable bbox. Every pair is tested in both temporal directions.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Plate condition</th><th class="num">Maximum gap</th><th class="num">Position requirement</th></tr></thead>
+          <tbody>
+            <tr><td>Both plates fuzzy-match</td><td class="num"><code>mergeAbsoluteMaxGapMs</code>, default 5 min</td><td class="num">stable IoU &gt;= 0.3</td></tr>
+            <tr><td>Both plates differ beyond edit threshold</td><td class="num">none</td><td class="num">never merge</td></tr>
+            <tr><td>One or both plates absent</td><td class="num"><code>mergeMaxGapMs</code>, default 2 min</td><td class="num">effective stable IoU &gt;= 0.9</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The no-plate code first accepts <code>mergeMinIoU</code> (0.95), then returns whether IoU exceeds <code>mergeStrictIoU</code> (0.9). With defaults, the effective threshold is therefore 0.9; the 0.95 branch does not alter the result.</p>
+      <p>Pairs are unioned with union-find, so merge membership is transitive.</p>
+
+      <div class="diagram">
+        <div class="dg-head"><span>state · deterministic merge decision</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+stateDiagram-v2
+    [*] --> Fragment
+    Fragment --> PairCandidate: non-overlapping time order
+    PairCandidate --> Rejected: gap exceeds absolute maximum
+    PairCandidate --> PlateCompared: within absolute maximum
+    PlateCompared --> Rejected: two contradictory plates
+    PlateCompared --> PositionCompared: same/fuzzy plate
+    PlateCompared --> UncertainPosition: one or both plates absent
+    PositionCompared --> Unioned: IoU >= plate-match threshold
+    PositionCompared --> Rejected: IoU too low
+    UncertainPosition --> Unioned: short gap and strict IoU
+    UncertainPosition --> Rejected: long gap or low IoU
+    Unioned --> MergeGroup: transitive union
+    MergeGroup --> EnrichedTrack: mergeGroup then Phase 3
+        </div>
+      </div>
+
+      <h3>Merge construction</h3>
+      <p><code>mergeGroup</code>:</p>
+      <ul>
+        <li>sorts fragments by <code>firstSeen</code>, then <code>lastSeen</code>;</li>
+        <li>preserves chronological fragment order;</li>
+        <li>deduplicates photo IDs while keeping each photo paired with its bbox;</li>
+        <li>keeps the first non-null plate and its confidence;</li>
+        <li>recalculates stable position and geozone;</li>
+        <li>keeps the earliest UID;</li>
+        <li>resets status/overstay for Phase 3;</li>
+        <li>selects the strongest geozone detection source.</li>
+      </ul>
+
+      <h3>Before and after example</h3>
+      <pre data-lang="example"><code>Before:
+  T1 10:00-10:05, plate AB12CDE, photos [900, 901]
+  T2 10:06-10:30, plate AB12C0E, photos [100, 101]
+
+If edit distance &lt;= 2, gap &lt;= 5 minutes, and stable IoU &gt;= 0.3:
+
+After:
+  UID from T1
+  10:00-10:30
+  photos [900, 901, 100, 101]
+  plate AB12CDE (first non-null, not necessarily highest-confidence)</code></pre>
+
+      <h3>AI merge</h3>
+      <p>AI merge is a separate post-persistence workflow:</p>
+      <ol>
+        <li><code>vw_AiMergeClusters</code> groups non-merged, unreviewed tracks by camera, date, geozone, and 100-pixel spatial bucket, with consecutive gaps from 0 to 15 minutes.</li>
+        <li><code>AiAgentMergeTrackCommand</code> loads tracks, representative photos, and gap photos.</li>
+        <li>One of three strategies runs: <code>separate-images</code>, <code>composite-grid</code>, or <code>binary-merge</code>.</li>
+        <li>Pair/group decisions use LLM evidence and a default confidence threshold of 0.9.</li>
+        <li>A merge generally requires the same vehicle, no evidence it left during the gap, and sufficient confidence.</li>
+        <li>A new merged track is inserted transactionally; source tracks become <code>merged</code> and point to it.</li>
+      </ol>
+      <p>AI merge reuses <code>mergeGroup()</code> and <code>enrichTracks()</code>. Its re-enrichment defaults to <code>Europe/London</code> and no exemptions unless the caller supplies them, which can produce different overstay semantics from the original camera-specific build.</p>
+    </section>
+
+    <!-- ============ 08 PHASE 2 DECISION TREE ============ -->
+    <section id="sec8">
+      <h2><span class="h-num">08</span> Phase 2 Decision Tree</h2>
+      <hr class="section-rule" />
+      <div class="diagram">
+        <div class="dg-head"><span>flowchart · pairwise merge decision</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+flowchart TD
+    A[Track pair t1,t2] --> B{Can t2 start after t1 ends?}
+    B -->|No| X[Try reverse direction]
+    B -->|Yes| C{Gap <= absolute max?}
+    C -->|No| R[Reject]
+    C -->|Yes| D[Calculate stable-bbox IoU]
+    D --> E{Both have plates?}
+    E -->|Yes| F{Levenshtein distance <= threshold?}
+    F -->|No| R
+    F -->|Yes| G{IoU >= plate-match minimum?}
+    G -->|Yes| U[Union groups]
+    G -->|No| R
+    E -->|No| H{Gap <= uncertain-identity max?}
+    H -->|No| R
+    H -->|Yes| I{IoU >= mergeMinIoU?}
+    I -->|Yes| U
+    I -->|No| J{IoU >= mergeStrictIoU?}
+    J -->|Yes| U
+    J -->|No| R
+    U --> K[Transitive merge group]
+    K --> L[Chronologically combine observations]
+    L --> M[Recompute zone and enrich]
+        </div>
+      </div>
+
+      <h3>Transitive behavior</h3>
+      <p>Union-find means every member need not be mutually compatible. Example:</p>
+      <pre data-lang="example"><code>A: plate AB12CDE
+B: no plate
+C: plate XY99ZZZ
+
+A can merge with B by position.
+B can merge with C by position.
+A and C would reject each other, but all three can enter one union group.</code></pre>
+      <div class="callout danger">
+        <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>
+        <div><p>This is a major identity-integrity risk.</p></div>
+      </div>
+    </section>
+
+    <!-- ============ 09 PHASE 3 ENRICH ============ -->
+    <section id="sec9">
+      <h2><span class="h-num">09</span> Phase 3 — Enrich With Computed Fields</h2>
+      <hr class="section-rule" />
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Field</th><th>Source</th><th>Calculation</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code>firstSeen</code> / entry time</td><td>Earliest observation</td><td>Preserved</td><td>Event start</td></tr>
+            <tr><td><code>lastSeen</code> / exit time</td><td>Latest observation</td><td>Preserved</td><td>Event end</td></tr>
+            <tr><td><code>durationSeconds</code></td><td>First/last timestamps</td><td>floor difference in seconds</td><td>Total observed span</td></tr>
+            <tr><td><code>imageCount</code></td><td><code>photoIds</code></td><td>array length</td><td>Evidence density</td></tr>
+            <tr><td><code>geozoneId</code></td><td>Build/merge</td><td>first zone; stable-bbox zone after merge</td><td>Enforcement rule lookup</td></tr>
+            <tr><td><code>overstayAt</code></td><td>Enforcement overlap</td><td>overlap start + grace</td><td>First violation instant</td></tr>
+            <tr><td><code>overstaySeconds</code></td><td><code>lastSeen</code>, <code>overstayAt</code></td><td>floor difference</td><td>Violation duration</td></tr>
+            <tr><td><code>status</code></td><td>prior status + overstay</td><td><code>overstay</code> if any segment reaches grace and no exemption overlaps</td><td>Workflow routing</td></tr>
+            <tr><td><code>evidencePhotoIds</code></td><td>ordered observations</td><td>core selector; later replaced by command selector</td><td>Review/transfer evidence</td></tr>
+            <tr><td><code>stableCenterX/Y</code></td><td>all bboxes</td><td>center of median-based stable bbox</td><td>AI-merge clustering</td></tr>
+            <tr><td><code>plateNumber</code></td><td>Phase 1/merge</td><td>exact-text weighted vote / first non-null fragment</td><td>Identity hypothesis</td></tr>
+            <tr><td><code>plateConfidence</code></td><td>winning plate observations</td><td>average confidence, intended 0-100</td><td>Review/automation confidence</td></tr>
+            <tr><td><code>classificationType</code></td><td>command layer</td><td>plate presence + geozone source</td><td>Routing and approval policy</td></tr>
+            <tr><td><code>zoneId</code></td><td>geozone-to-zone map</td><td>resolved from geozone, with camera fallback in repository paths</td><td>PCN operational zone</td></tr>
+            <tr><td><code>permit</code></td><td>downstream pipeline</td><td>external permit lookup</td><td>Auto-resolution/review</td></tr>
+            <tr><td><code>vehicleInfo</code></td><td>downstream pipeline</td><td>DVLA lookup</td><td>EV auto-resolution</td></tr>
+            <tr><td>AI fields</td><td>downstream AI review</td><td>model result</td><td>Reviewer assistance</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Overstay calculation</h3>
+      <p>For windows matching the business weekday of <code>firstSeen</code>:</p>
+      <pre data-lang="calculation"><code>overlapStart = max(firstSeen, windowStart)
+overlapEnd   = min(lastSeen, windowEnd)
+segmentDuration = overlapEnd - overlapStart</code></pre>
+      <p>If <code>segmentDuration &gt;= gracePeriodSeconds</code>, that window violates at:</p>
+      <pre data-lang="calculation"><code>segmentOverstayAt = overlapStart + gracePeriodSeconds</code></pre>
+      <p>The earliest violating instant wins. Separate enforcement windows are not summed.</p>
+      <p>Any overlap between the track interval and a camera exemption range suppresses the overstay entirely.</p>
+    </section>
+
+    <!-- ============ 10 EVIDENCE SELECTION ============ -->
+    <section id="sec10">
+      <h2><span class="h-num">10</span> Evidence Selection Logic</h2>
+      <hr class="section-rule" />
+      <p>There are two evidence selectors:</p>
+      <ol>
+        <li><code>selectCoreEvidencePhotos</code> chooses by observation-array position:
+          <ul>
+            <li>one photo: entry only;</li>
+            <li>two photos: entry, then the second photo duplicated as grace and exit;</li>
+            <li>three or more: first, middle, last.</li>
+          </ul>
+        </li>
+        <li>Current <code>DetectTrackCommand</code> replaces this with chronological selection:
+          <ul>
+            <li>entry: earliest <code>CaptureAt</code>;</li>
+            <li>grace: first observation at or after <code>overstayAt</code>;</li>
+            <li>exit: latest <code>CaptureAt</code>;</li>
+            <li>no grace photo when there is no <code>overstayAt</code> or no later observation.</li>
+          </ul>
+        </li>
+      </ol>
+      <p>The command then enriches each record with:</p>
+      <ul>
+        <li>the positionally aligned vehicle bbox;</li>
+        <li>plate bbox and text from the matching detection in that photo;</li>
+        <li>direct use when one candidate exists;</li>
+        <li>highest vehicle IoU when multiple candidates exist, requiring IoU greater than the default threshold.</li>
+      </ul>
+
+      <div class="diagram">
+        <div class="dg-head"><span>flowchart · evidence enrichment</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+flowchart TD
+    A[Pair photoIds with allBboxes] --> B{Lengths equal?}
+    B -->|No| X[Skip malformed track]
+    B -->|Yes| C[Join CameraPhotos by photoId]
+    C --> D[Sort by CaptureAt then photoId]
+    D --> E[Entry = first]
+    D --> F[Exit = last]
+    D --> G{overstayAt exists?}
+    G -->|Yes| H[Grace = first capture at/after overstayAt]
+    G -->|No| I[No grace evidence]
+    E --> J[Parse detections for each selected photo]
+    F --> J
+    H --> J
+    J --> K[IoU-match vehicle to plate candidate]
+    K --> L[Persist enriched evidence JSON]
+        </div>
+      </div>
+      <p>AI merge still uses the domain selector when it re-enriches merged tracks. A TODO explicitly notes that it must adopt the capture-time evidence ordering.</p>
+    </section>
+
+    <!-- ============ 11 STATE MACHINE ============ -->
+    <section id="sec11">
+      <h2><span class="h-num">11</span> Track State Machine</h2>
+      <hr class="section-rule" />
+      <p>The actual implementation does not persist explicit <code>building</code>, <code>enriched</code>, or <code>readyForReview</code> states. Those are processing phases, not database statuses.</p>
+      <div class="diagram">
+        <div class="dg-head"><span>state · workflow status transitions</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+stateDiagram-v2
+    [*] --> in_geozone: built, grace not exceeded
+    [*] --> parked: declared domain possibility
+    [*] --> overstay: grace exceeded and not exempt
+
+    overstay --> system_rejected: valid permit or EV exemption
+    overstay --> overstay: AI pre-review enriches without mandatory status change
+    overstay --> verified: human approval
+    overstay --> rejected: human rejection
+    overstay --> merged: consumed by AI merge
+
+    in_geozone --> merged: optional AI merge
+    parked --> merged: optional AI merge
+
+    verified --> verified: transfer records PCN ID/time
+    verified --> needs_review: possible stored-procedure fallback path
+
+    system_rejected --> [*]
+    rejected --> [*]
+    merged --> [*]
+        </div>
+      </div>
+      <p>Notes:</p>
+      <ul>
+        <li><code>verifying</code> and <code>transferred</code> are declared enum values but are not central transitions in the inspected application path.</li>
+        <li><code>parked</code> is effectively unreachable in normal Phase 1 creation because a track is only created with a non-null <code>geozoneId</code>, and the update condition requires <code>!track.geozoneId</code> before assigning <code>parked</code>.</li>
+        <li>Human review eligibility is largely expressed through SQL views, not a <code>ready_for_review</code> status.</li>
+      </ul>
+    </section>
+
+    <!-- ============ 12 DETECTTRACKCOMMAND ============ -->
+    <section id="sec12">
+      <h2><span class="h-num">12</span> DetectTrackCommand Analysis</h2>
+      <hr class="section-rule" />
+      <h3>Responsibilities</h3>
+      <ul>
+        <li>Resolve camera geozones and timezone.</li>
+        <li>Define the UTC range for a local business date.</li>
+        <li>Load all photos, including empty frames.</li>
+        <li>Parse vehicle/plate AI JSON.</li>
+        <li>Resolve active grace-period windows.</li>
+        <li>Load overlapping exemption periods.</li>
+        <li>Build tracks with runtime configuration.</li>
+        <li>Convert domain tracks into persistence shapes.</li>
+        <li>Resolve zone IDs and classification types.</li>
+        <li>Select and enrich evidence.</li>
+        <li>Intended: replace existing day tracks, maintain job metrics, batch-save, and publish overstay tracks.</li>
+      </ul>
+
+      <h3>Inputs and outputs</h3>
+      <pre data-lang="io"><code>Input:
+  cameraId
+  processingDate YYYY-MM-DD
+  optional limit (currently only logged)
+  optional IoU threshold
+  optional frame-gap tolerance
+
+Return:
+  Promise&lt;void&gt;
+
+Side effects intended:
+  Tracks/jobs writes, debug file, queue messages
+
+Side effects current:
+  DB reads and console/Nest logging only</code></pre>
+
+      <div class="diagram">
+        <div class="dg-head"><span>sequence · DetectTrackCommand execution</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+sequenceDiagram
+    participant Caller
+    participant Command as DetectTrackCommand
+    participant TrackRepo
+    participant PhotoRepo
+    participant ExemptionRepo
+    participant Builder
+    participant Publisher
+
+    Caller->>Command: execute(cameraId,date)
+    Command->>TrackRepo: geozones/config/timezone
+    Command->>PhotoRepo: all daily photos ordered by capture
+    Command->>ExemptionRepo: overlapping exemptions
+    Command->>Command: JSON -> Frame[] and Geozone[]
+    Command->>Builder: build(...)
+    Builder-->>Command: BuiltTrack[]
+    Command->>Command: chronology, evidence, zone, classification
+    Command--xTrackRepo: delete/batch save/job updates commented
+    Command--xPublisher: permit queue publication commented
+        </div>
+      </div>
+
+      <h3>Classification routing</h3>
+      <p>Intended publication selects only persisted <code>overstay</code> tracks:</p>
+      <ul>
+        <li>Types 1, 2, and 3: permit/pre-verification route.</li>
+        <li>Type 4: excluded.</li>
+        <li>Type 3 bypasses permit and EV checks in <code>OverstayTrackProcessor</code> and is dispatched to AI review.</li>
+      </ul>
+      <p>Sorting by classification before insertion gives Type 1 earlier insertion/publication order but cannot guarantee end-to-end ordering with concurrent queue consumers.</p>
+    </section>
+
+    <!-- ============ 13 REPOSITORY LAYER ============ -->
+    <section id="sec13">
+      <h2><span class="h-num">13</span> Repository Layer Analysis</h2>
+      <hr class="section-rule" />
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Repository/method</th><th>Query/table</th><th>Purpose</th><th>Performance/index notes</th></tr></thead>
+          <tbody>
+            <tr><td><code>PhotoDetectionRepository.findAllPhotosForCameraDate</code></td><td><code>CameraPhotos</code> by camera and UTC range, ordered by <code>CaptureAt</code></td><td>Complete frame stream</td><td>Needs composite <code>(CameraId, CaptureAt)</code>; single-column indexes are less effective</td></tr>
+            <tr><td><code>TrackRepository.getGeozonesWithConfigsForCamera</code></td><td>view + <code>Cameras</code> + <code>GeoZones</code></td><td>Zone polygons, rules, timezone</td><td>View and joins should index camera/geozone keys</td></tr>
+            <tr><td><code>ExemptionPeriodRepository.findOverlappingForCamera</code></td><td>exemption date ranges</td><td>Suppress violations</td><td>Needs camera plus effective-date access path</td></tr>
+            <tr><td><code>deleteTracksByCameraAndDate</code></td><td>hard delete <code>Tracks</code> by camera/time</td><td>Idempotent rebuild</td><td>Needs <code>(CameraId, FirstSeen)</code>; currently disabled</td></tr>
+            <tr><td><code>batchSaveTracks</code></td><td>chunked <code>bulkCreate</code></td><td>Persist results</td><td>Efficient per batch, no transaction across all batches</td></tr>
+            <tr><td><code>saveJob</code> / job updates</td><td><code>TrackProcessingJobs</code></td><td>Audit and counters</td><td>Separate indexes exist; composite camera/date would improve lookup</td></tr>
+            <tr><td><code>findByIds</code></td><td><code>Tracks.Id IN (...)</code></td><td>AI merge input</td><td>PK-backed</td></tr>
+            <tr><td><code>saveTrackInTx</code> / <code>markTracksMergedBulk</code></td><td>transactional <code>Tracks</code> writes</td><td>AI merged parent and source status</td><td>Appropriate transaction boundary</td></tr>
+            <tr><td><code>findPhotoDetectionsForTracks</code></td><td>dynamic ID list against <code>CameraPhotos</code></td><td>Evidence enrichment</td><td>PK-backed, but large lists create long SQL</td></tr>
+            <tr><td><code>markTrackPermitChecked</code></td><td>update <code>Tracks</code></td><td>Pipeline state/data</td><td>PK-backed</td></tr>
+            <tr><td><code>systemRejectTrack</code></td><td>update <code>Tracks</code></td><td>Terminal auto-resolution</td><td>PK-backed</td></tr>
+            <tr><td><code>transferSingleTrack</code></td><td>stored procedure + readback</td><td>Create PCN idempotently</td><td>Row locking is handled in the SP</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Query risks</h3>
+      <ul>
+        <li>The daily photo query loads full AI JSON for every photo into memory.</li>
+        <li><code>DetectTrackCommand</code> parses the same detection JSON multiple times: counting, frame conversion, and evidence enrichment.</li>
+        <li>AI merge downloads images and gap sequences per cluster, which is network/LLM bound.</li>
+        <li>Some views use <code>CAST(FirstSeen AS DATE)</code>, which can prevent index seeks.</li>
+        <li>The builder's persisted observation arrays are JSON blobs, so SQL cannot efficiently query individual frame membership.</li>
+        <li><code>batchSaveTracks</code> is chunked but not atomic across the day. A later batch failure leaves partial data unless prior deletion and retry behavior are carefully controlled.</li>
+      </ul>
+    </section>
+
+    <!-- ============ 14 DATABASE IMPACT ============ -->
+    <section id="sec14">
+      <h2><span class="h-num">14</span> Database Impact</h2>
+      <hr class="section-rule" />
+      <h3>Tables directly involved</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Table/view</th><th>Read/write</th><th>Role</th></tr></thead>
+          <tbody>
+            <tr><td><code>dbo.CameraPhotos</code></td><td>Read</td><td>Source frames and AI detections</td></tr>
+            <tr><td><code>dbo.Cameras</code></td><td>Read</td><td>Timezone, zone, camera eligibility</td></tr>
+            <tr><td><code>dbo.GeoZones</code> / <code>vw_CameraGeozones</code></td><td>Read</td><td>Polygon, view, reason, operation config</td></tr>
+            <tr><td>Exemption periods table</td><td>Read</td><td>Camera-level exclusion intervals</td></tr>
+            <tr><td><code>dbo.TrackProcessingJobs</code></td><td>Intended read/write</td><td>Per-camera/day execution audit</td></tr>
+            <tr><td><code>dbo.Tracks</code></td><td>Intended write; downstream read/write</td><td>Event record and workflow aggregate</td></tr>
+            <tr><td><code>dbo.AiMergeClusterResults</code></td><td>Write</td><td>AI merge audit</td></tr>
+            <tr><td><code>dbo.PotentialContraventions</code></td><td>Read/write through stored procedures</td><td>Formal contravention</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>CameraPhotoVehicles</code> is not used by the current TrackBuilder path. Vehicle observations come directly from <code>CameraPhotos.AiPlateDetectionResponse</code>.</p>
+
+      <div class="diagram">
+        <div class="dg-head"><span>ER · table relationships by foreign key</span><button class="zoom" data-zoom>⤢ zoom</button></div>
+        <div class="mermaid">
+erDiagram
+    CAMERAS ||--o{ CAMERA_PHOTOS : CameraId
+    CAMERAS ||--o{ GEOZONES : CameraId
+    CAMERAS ||--o{ EXEMPTION_PERIODS : CameraId
+    CAMERAS ||--o{ TRACK_PROCESSING_JOBS : CameraId
+    TRACK_PROCESSING_JOBS ||--o{ TRACKS : JobId
+    GEOZONES ||--o{ TRACKS : GeozoneId
+    TRACKS o|--o{ TRACKS : MergedTrackId
+    TRACKS o|--o| POTENTIAL_CONTRAVENTIONS : TransferredPotentialContraventionId
+    CAMERAS ||--o{ AI_MERGE_CLUSTER_RESULTS : CameraId
+        </div>
+      </div>
+
+      <h3>Existing track indexes</h3>
+      <p>The baseline creates indexes on camera, geozone, status, first-seen, overstay time, plate, stable position, merged-track ID, and AI-merge-reviewed timestamp. A later migration adds <code>ZoneId</code>.</p>
+      <p>The most important missing/uncertain access paths for this workflow are:</p>
+      <ul>
+        <li><code>CameraPhotos(CameraId, CaptureAt)</code> including <code>Id</code>, <code>ViewId</code>, and detection JSON if operationally acceptable.</li>
+        <li><code>Tracks(CameraId, FirstSeen)</code> for day deletion/listing.</li>
+        <li><code>TrackProcessingJobs(CameraId, ProcessingDate, CreatedAt)</code> for latest-job lookup.</li>
+      </ul>
+    </section>
+
+    <!-- ============ 15 PERFORMANCE ============ -->
+    <section id="sec15">
+      <h2><span class="h-num">15</span> Performance Analysis</h2>
+      <hr class="section-rule" />
+      <h3>Critical</h3>
+      <h4>Quadratic deterministic merge</h4>
+      <p><code>mergeTracks</code> compares every pair: <code>O(T^2)</code>. It then maps each union group with repeated <code>tracks.find</code>, adding avoidable linear lookups. A busy camera/day with many fragments can become CPU-bound.</p>
+      <h4>Geozone overlap sampling in the inner loop</h4>
+      <p>Every detection can sample 100 points for every geozone, and each point runs ray casting across polygon vertices. This dominates Phase 1 when there are many zones or complex polygons.</p>
+
+      <h3>High</h3>
+      <h4>Repeated active-track scans</h4>
+      <p>Plate matching scans all active tracks; fallback maps, filters, and sorts all active tracks. Worst-case association is approximately <code>O(detections * activeTracks log activeTracks)</code>.</p>
+      <h4>Full-day in-memory payload</h4>
+      <p>All photos and detection JSON are loaded before processing. The builder then retains all track boxes and IDs. Large days increase heap usage and garbage collection.</p>
+      <h4>Duplicate JSON parsing</h4>
+      <p>Detection JSON is parsed for counting, frame conversion, and selected evidence. Parsing once into a normalized photo structure would reduce CPU and malformed-data divergence.</p>
+      <h4>AI merge cost</h4>
+      <p>Cluster processing downloads multiple images per track and gap, performs image composition/cropping, and calls Gemini. Concurrency and rate-limit handling make this operationally expensive and failure-prone.</p>
+
+      <h3>Medium</h3>
+      <ul>
+        <li>Candidate arrays are allocated and sorted for every fallback detection.</li>
+        <li>Median stable boxes sort four arrays per track.</li>
+        <li>Dynamic <code>IN</code> SQL is generated for evidence photo IDs.</li>
+        <li>JSON columns increase row size and write amplification.</li>
+        <li>Fire-and-forget queue sends cannot provide transactional assurance or reliable caller-visible failure.</li>
+      </ul>
+    </section>
+
+    <!-- ============ 16 HIDDEN ASSUMPTIONS ============ -->
+    <section id="sec16">
+      <h2><span class="h-num">16</span> Hidden Assumptions</h2>
+      <hr class="section-rule" />
+      <ol>
+        <li>Repository output is chronologically ordered; the builder does not enforce ordering.</li>
+        <li><code>CaptureAt</code> values are UTC and parse correctly.</li>
+        <li>One business day is a suitable processing boundary; tracks do not need continuity across midnight.</li>
+        <li>Every PTZ view has matching geozones with the same <code>viewId</code>.</li>
+        <li>Missing/null <code>viewId</code> can safely share sentinel partition <code>0</code>.</li>
+        <li>Pixel coordinates are comparable across all frames in one view.</li>
+        <li>A parked vehicle's vehicle/plate box remains sufficiently stable for IoU matching.</li>
+        <li>One frame gap has consistent business meaning despite variable camera capture cadence.</li>
+        <li>A 10x10 sampled overlap is accurate enough near irregular polygon boundaries.</li>
+        <li>The first matching geozone is the correct geozone when polygons overlap.</li>
+        <li>Any plate-box corner inside a polygon is strong enough to establish zone membership.</li>
+        <li>OCR confidence uses a 0-1 scale, although initial and subsequent confidence storage use inconsistent scaling.</li>
+        <li>Exact normalized OCR strings are sufficient for Phase 1 voting.</li>
+        <li>Levenshtein distance &lt;= 2 is safe for all plate lengths.</li>
+        <li>A median box meaningfully represents stationary position.</li>
+        <li>Transitive pair compatibility implies whole-group identity compatibility.</li>
+        <li>A track's weekday can be determined solely from <code>firstSeen</code>.</li>
+        <li>Enforcement windows do not cross midnight, or <code>toSeconds</code> is always later than <code>fromSeconds</code>.</li>
+        <li>Any exemption overlap should exempt the entire track, even if most of the overstay lies outside the exemption.</li>
+        <li>Two observations are the minimum evidence required; all one-frame vehicles can be discarded.</li>
+        <li><code>photoIds</code> and <code>allBboxes</code> remain perfectly aligned.</li>
+        <li>Photo IDs are not chronological; current merge code correctly avoids relying on numeric order.</li>
+        <li>First non-null plate after fragment sorting is good enough for a merged track.</li>
+        <li>Random 64-bit track UIDs have acceptable collision probability and do not need deterministic replay.</li>
+        <li>Queue retries can safely repeat the command; this is only true when day deletion/job handling is active and coordinated.</li>
+      </ol>
+    </section>
+
+    <!-- ============ 17 FAILURE SCENARIOS ============ -->
+    <section id="sec17">
+      <h2><span class="h-num">17</span> Failure Scenarios</h2>
+      <hr class="section-rule" />
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Scenario</th><th>Current behavior</th><th>Expected/safer behavior</th><th>Risk</th></tr></thead>
+          <tbody>
+            <tr><td>No geozones</td><td>Command logs and returns</td><td>Record completed/skipped job</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Missing detection JSON</td><td>Frame has no detections</td><td>Continue as empty frame</td><td><span class="pill low">Low</span></td></tr>
+            <tr><td>Malformed JSON in <code>convertToFrames</code></td><td>Uncaught parse error fails command</td><td>Skip/record malformed photo</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>Invalid warped box</td><td>Detection skipped or plate box used as vehicle box</td><td>Record quality metric</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Duplicate photos</td><td>Can append duplicate photo IDs, especially with multiple detections</td><td>Enforce one observation per track/frame</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>OCR mismatch</td><td>Fallback may veto or fragment; fuzzy merge may reconnect</td><td>Confidence-aware identity model</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Missing frames</td><td>Gap counted by frame count only</td><td>Add elapsed-time constraint</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>Overlapping geozones</td><td>First array match wins</td><td>Deterministic priority/best overlap</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>Database read failure</td><td>Command throws</td><td>Queue retry and job failure audit</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Database write failure</td><td>Current writes disabled; intended batches may partially commit</td><td>Transaction/idempotency key</td><td><span class="pill critical">Critical</span></td></tr>
+            <tr><td>Queue send failure</td><td>Publisher logs asynchronously; caller sees success</td><td>Outbox or awaited send</td><td><span class="pill critical">Critical</span></td></tr>
+            <tr><td>Queue redelivery</td><td>Receiver abandons and retries</td><td>Idempotent rebuild/pipeline writes</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>Vertex AI 429</td><td>Message is completed to stop retry storm</td><td>Explicit deferred retry/dead-letter policy</td><td><span class="pill high">High</span></td></tr>
+            <tr><td>AI merge failure</td><td>Transaction protects DB writes; message handling determines retry</td><td>Audit failed cluster and retry policy</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Exemption lookup failure</td><td>Command fails before build</td><td>Fail closed with visible job error</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Invalid timezone</td><td>Falls back to configured default</td><td>Alert and explicit camera remediation</td><td><span class="pill medium">Medium</span></td></tr>
+            <tr><td>Evidence alignment mismatch</td><td>Current command skips malformed track</td><td>Persist quarantine/diagnostic record</td><td><span class="pill high">High</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============ 18 KNOWN BUGS ============ -->
+    <section id="sec18">
+      <h2><span class="h-num">18</span> Known Bugs and Edge Cases</h2>
+      <hr class="section-rule" />
+
+      <h3>1. Claimed determinism is false</h3>
+      <p>The service comments say identical input produces identical output, but UIDs use <code>randomBytes(8)</code>. Functional grouping may be repeatable; output identity is not.</p>
+
+      <h3>2. Multiple detections can attach to one track in the same frame</h3>
+      <p>Already matched tracks remain candidates for later detections. This can merge two vehicles into one track and duplicate the same photo ID.</p>
+
+      <h3>3. Plate-first selection is first-match, not best-match</h3>
+      <p>If several active tracks pass a plate rule, insertion order decides. The algorithm does not maximize plate IoU, similarity, or center proximity.</p>
+
+      <h3>4. Matching ignores geozone identity</h3>
+      <p>A detection can match an active track even when it matches another geozone or no geozone. <code>geozoneId</code> remains the original zone until a later fragment merge recalculates it.</p>
+
+      <h3>5. <code>parked</code> status is effectively unreachable</h3>
+      <p>Tracks are created only with a geozone ID. The update code sets <code>parked</code> only when no geozone matches <strong>and</strong> <code>!track.geozoneId</code>; the second condition is normally false.</p>
+
+      <h3>6. Plate confidence scale is inconsistent</h3>
+      <p>Creation stores rounded raw confidence, likely 0-1. The next successful update multiplies average confidence by 100. One-observation and multi-observation tracks can therefore use different scales.</p>
+
+      <h3>7. Phase 1 fuzzy plate selection is unused</h3>
+      <p><code>finalizeTrack</code> accepts a Levenshtein threshold but ignores it. Fuzzy candidate grouping utilities exist but are not called.</p>
+
+      <h3>8. No-plate merge thresholds are redundant</h3>
+      <p>The current control flow makes <code>mergeStrictIoU</code> the effective lower threshold; <code>mergeMinIoU</code> does not create a distinct decision outcome.</p>
+
+      <h3>9. Transitive merge can bridge contradictory plates</h3>
+      <p>A no-plate fragment can connect two tracks whose plates directly contradict each other.</p>
+
+      <h3>10. Merged plate is not selected by confidence</h3>
+      <p><code>mergeGroup</code> chooses the first non-null plate and confidence rather than voting across fragments.</p>
+
+      <h3>11. Multi-day and overnight windows are unsafe</h3>
+      <p>Only the weekday/day of <code>firstSeen</code> is evaluated. <code>buildBusinessWindowUtc</code> does not roll an end time into the next day when <code>toSeconds &lt; fromSeconds</code>.</p>
+
+      <h3>12. Exemption semantics are broad</h3>
+      <p>Any interval overlap suppresses the complete overstay, even if the violation begins before or continues long after the exemption.</p>
+
+      <h3>13. Builder evidence and persisted evidence disagree</h3>
+      <p>The domain's middle-photo grace selector differs from the command's first-photo-at/after-overstay selector. AI merge still uses the domain behavior.</p>
+
+      <h3>14. Current command does not persist</h3>
+      <p>The working tree passes <code>jobId=0</code>, logs tracks, and comments out all inserts and publications. If invoked expecting production processing, it silently produces no durable result.</p>
+
+      <h3>15. Queue consumers are not registered</h3>
+      <p><code>QUEUE_RECEIVERS</code> is defined but spread into providers only as a comment. Queue-driven lifecycle diagrams represent intended, not currently active, module behavior.</p>
+
+      <h3>16. Fire-and-forget publication can lose work</h3>
+      <p><code>AzureServiceBusAdapter.sendMessageToQueue</code> returns before delivery and catches errors internally. The originating database operation cannot know publication failed.</p>
+    </section>
+
+    <!-- ============ 19 REFACTORING ============ -->
+    <section id="sec19">
+      <h2><span class="h-num">19</span> Refactoring Opportunities</h2>
+      <hr class="section-rule" />
+
+      <h3>Quick Wins</h3>
+      <ol>
+        <li>Sort frames defensively by <code>capturedAt</code>, then <code>photoId</code>.</li>
+        <li>Prevent more than one detection from matching the same active track per frame.</li>
+        <li>Normalize plate confidence to one documented scale at ingestion.</li>
+        <li>Remove or implement the unused Phase 1 Levenshtein selection parameter.</li>
+        <li>Replace first-match plate association with scored best-match selection.</li>
+        <li>Make no-plate merge thresholds express one clear policy.</li>
+        <li>Add tests for overlapping geozones, multi-detection frames, malformed JSON, and contradictory transitive merges.</li>
+        <li>Remove temporary <code>console.log</code> and either restore persistence intentionally or put the command behind an explicit dry-run option.</li>
+      </ol>
+      <p><strong>ROI:</strong> high correctness gain with limited architectural change.</p>
+
+      <h3>Medium Improvements</h3>
+      <ol>
+        <li>Introduce an <code>Observation</code> object <code>{photoId, capturedAt, bbox, plate...}</code> instead of parallel arrays.</li>
+        <li>Parse each photo's detection JSON once and reuse the normalized representation.</li>
+        <li>Include geozone compatibility in Phase 1 and Phase 2 matching.</li>
+        <li>Add elapsed-time gap constraints in addition to frame-count tolerance.</li>
+        <li>Select merged plate using weighted voting across all fragment candidates.</li>
+        <li>Validate whole union groups for plate contradictions before merging.</li>
+        <li>Unify evidence selection across initial build and AI merge.</li>
+        <li>Evaluate enforcement windows per calendar segment for overnight/multi-day tracks.</li>
+        <li>Add composite database indexes based on measured query plans.</li>
+      </ol>
+      <p><strong>ROI:</strong> removes recurring data-integrity failures and improves throughput; moderate migration/test cost.</p>
+
+      <h3>Architectural Improvements</h3>
+      <ol>
+        <li>Replace batch delete/reinsert with an idempotent processing-run model and deterministic observation keys.</li>
+        <li>Persist normalized track observations in a child table rather than JSON parallel arrays.</li>
+        <li>Use a formal assignment algorithm per frame, such as weighted bipartite matching, to enforce one detection per track and one track per detection.</li>
+        <li>Spatially index geozones or precompute coarse bounding boxes before polygon sampling.</li>
+        <li>Generate merge candidates with time/spatial indexes before pairwise comparison.</li>
+        <li>Introduce a transactional outbox for track-created and review messages.</li>
+        <li>Consolidate duplicate domain interfaces in <code>DetectTrackCommand</code>, adapters, and track-builder types.</li>
+        <li>Model workflow transitions centrally rather than distributing string statuses across commands, views, and procedures.</li>
+      </ol>
+      <p><strong>ROI:</strong> strongest long-term reliability and scalability, but requires schema and operational migration.</p>
+    </section>
+
+    <!-- ============ 20 FINAL SUMMARY ============ -->
+    <section id="sec20">
+      <h2><span class="h-num">20</span> Final Summary</h2>
+      <hr class="section-rule" />
+      <h3>1. How TrackBuilder works</h3>
+      <p>TrackBuilder partitions photos by PTZ view, associates each vehicle detection with an active track using plate evidence followed by vehicle-box IoU, closes tracks after configurable missed frames, discards single-observation tracks, reconnects fragments using time/position/fuzzy-plate rules, and enriches the result with duration, geozone, overstay, evidence, and stable position. <code>DetectTrackCommand</code> adapts database data into this model and is intended to persist and route overstay tracks into permit, AI, human-review, and PCN workflows.</p>
+
+      <h3>2. Biggest technical debt</h3>
+      <p>The same concept is represented by duplicated interfaces, parallel JSON arrays, string statuses, SQL views, command-local enums, adapters, and stored procedures. Invariants such as photo/bbox alignment and legal state transitions are not enforced by one authoritative model.</p>
+
+      <h3>3. Biggest scalability risk</h3>
+      <p>The combination of full-day in-memory loading, 100-point polygon sampling in the detection inner loop, repeated scans of active tracks, and <code>O(T^2)</code> fragment merging will degrade sharply for high-photo-volume cameras.</p>
+
+      <h3>4. Biggest business risk</h3>
+      <p>Incorrect identity association can create a false parking event: same-frame duplicate assignment, first-match plate selection, geozone-independent matching, and transitive merging through a no-plate fragment can combine different vehicles. That error can propagate into human review and a formal contravention.</p>
+
+      <h3>5. Recommended next steps</h3>
+      <ol>
+        <li>Restore or explicitly gate current persistence/queue behavior so runtime intent is unambiguous.</li>
+        <li>Enforce one-to-one frame assignment and observation alignment.</li>
+        <li>Add group-level plate/geozone consistency checks before merge.</li>
+        <li>Normalize confidence and unify evidence selection.</li>
+        <li>Add correctness fixtures from real camera sequences before optimizing.</li>
+        <li>Profile high-volume camera days, then introduce spatial/time candidate indexing and composite DB indexes.</li>
+        <li>Plan a normalized <code>TrackObservations</code> schema and transactional outbox as the durable architectural direction.</li>
+      </ol>
+    </section>
+
+    <!-- ============ PRIMARY CODE EVIDENCE ============ -->
+    <section id="evidence">
+      <h2><span class="h-num">★</span> Primary Code Evidence</h2>
+      <hr class="section-rule" />
+      <footer class="docfoot">
+        <ul>
+          <li>src/modules/ecam-v2/domain/track-builder/services/track-builder/track-builder.service.ts</li>
+          <li>src/modules/ecam-v2/domain/track-builder/services/track-builder/track-builder.types.ts</li>
+          <li>src/modules/ecam-v2/domain/track-builder/phases/build-tracks.ts</li>
+          <li>src/modules/ecam-v2/domain/track-builder/phases/merge-tracks.ts</li>
+          <li>src/modules/ecam-v2/domain/track-builder/phases/enrich-tracks.ts</li>
+          <li>src/modules/ecam-v2/domain/track-builder/utils/*</li>
+          <li>src/modules/ecam-v2/command/DetectTrackCommand.ts</li>
+          <li>src/modules/ecam-v2/repository/TrackRepository.ts</li>
+          <li>src/modules/ecam-v2/repository/PhotoDetectionRepository.ts</li>
+          <li>src/modules/ecam-v2/model-sequelize/TrackModel.ts</li>
+          <li>src/modules/ecam-v2/model-sequelize/TrackProcessingJobModel.ts</li>
+          <li>src/modules/ecam-v2/domain/ai-merge/*</li>
+          <li>src/modules/ecam-v2/pipeline/OverstayTrackProcessor.ts</li>
+          <li>src/modules/ecam-v2/command/ApproveTrackCommand.ts</li>
+          <li>src/modules/ecam-v2/command/RejectTrackCommand.ts</li>
+          <li>src/modules/ecam-v2/command/TryConvertTrackToPotentialCommand.ts</li>
+          <li>src/modules/ecam-v2/EcamPipelineModule.ts</li>
+        </ul>
+        <p style="margin-top:22px">eCam v2 · TrackBuilderService Analysis — reverse-engineered from the repository working tree. Where the document describes the intended persisted lifecycle, current executable behavior is called out separately.</p>
+      </footer>
+    </section>
+
+   </div>
+  </main>
+</div>
+
+<!-- Back to top -->
+<button class="icon-btn backtotop" id="backTop" aria-label="Back to top">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+</button>
+
+<!-- Diagram zoom modal -->
+<div class="modal" id="modal" role="dialog" aria-modal="true" aria-label="Enlarged diagram">
+  <button class="icon-btn close" id="modalClose" aria-label="Close">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+  </button>
+  <div class="box" id="modalBox"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+(function () {
+  var root = document.documentElement;
+
+  /* ---------- Theme ---------- */
+  var stored = null;
+  try { stored = localStorage.getItem('tb-theme'); } catch (e) {}
+  if (!stored) stored = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  applyTheme(stored);
+
+  function applyTheme(t) {
+    root.setAttribute('data-theme', t);
+    document.getElementById('iconMoon').style.display = t === 'dark' ? 'none' : 'block';
+    document.getElementById('iconSun').style.display = t === 'dark' ? 'block' : 'none';
+    try { localStorage.setItem('tb-theme', t); } catch (e) {}
+  }
+  document.getElementById('themeBtn').addEventListener('click', function () {
+    var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    renderMermaid(); // re-render with theme colors
+  });
+
+  /* ---------- Mermaid ---------- */
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var sources = [];
+  document.querySelectorAll('.mermaid').forEach(function (el, i) {
+    el.setAttribute('data-msrc', el.textContent);
+    el.id = el.id || ('mmd-' + i);
+  });
+
+  function mermaidTheme() {
+    return root.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
+  }
+  function renderMermaid() {
+    if (!window.mermaid) return;
+    document.querySelectorAll('.mermaid').forEach(function (el) {
+      el.removeAttribute('data-processed');
+      el.innerHTML = el.getAttribute('data-msrc');
+    });
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: mermaidTheme(),
+      securityLevel: 'loose',
+      flowchart: { useMaxWidth: true, htmlLabels: true, curve: 'basis' },
+      sequence: { useMaxWidth: true },
+      er: { useMaxWidth: true }
+    });
+    try { mermaid.run({ querySelector: '.mermaid' }); } catch (e) { console.error(e); }
+  }
+  if (window.mermaid) renderMermaid();
+  else window.addEventListener('load', renderMermaid);
+
+  /* ---------- Diagram zoom modal ---------- */
+  var modal = document.getElementById('modal'),
+      modalBox = document.getElementById('modalBox');
+  document.querySelectorAll('[data-zoom]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var dg = btn.closest('.diagram').querySelector('.mermaid');
+      modalBox.innerHTML = dg.innerHTML;
+      modal.classList.add('open');
+    });
+  });
+  function closeModal() { modal.classList.remove('open'); modalBox.innerHTML = ''; }
+  document.getElementById('modalClose').addEventListener('click', closeModal);
+  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+
+  /* ---------- Mobile sidebar ---------- */
+  var sidebar = document.getElementById('sidebar'),
+      scrim = document.getElementById('scrim'),
+      menuBtn = document.getElementById('menuBtn');
+  function toggleNav(open) {
+    sidebar.classList.toggle('open', open);
+    scrim.classList.toggle('show', open);
+  }
+  menuBtn.addEventListener('click', function () { toggleNav(!sidebar.classList.contains('open')); });
+  scrim.addEventListener('click', function () { toggleNav(false); });
+
+  /* ---------- Nav: scrollspy + click close ---------- */
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('#nav a'));
+  var sections = navLinks.map(function (a) { return document.querySelector(a.getAttribute('href')); });
+  navLinks.forEach(function (a) {
+    a.addEventListener('click', function () { if (window.innerWidth <= 1024) toggleNav(false); });
+  });
+  function onScroll() {
+    // Use viewport-relative position so offsetParent nesting can't skew the match.
+    var threshold = 100;
+    var current = sections[0];
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i] && sections[i].getBoundingClientRect().top <= threshold) current = sections[i];
+    }
+    // Near the bottom, the last sections may be unreachable: force-activate the last visible one.
+    if ((window.innerHeight + window.scrollY) >= (document.documentElement.scrollHeight - 2)) {
+      current = sections[sections.length - 1];
+    }
+    navLinks.forEach(function (a) {
+      a.classList.toggle('active', current && a.getAttribute('href') === '#' + current.id);
+    });
+    // progress bar
+    var h = document.documentElement;
+    var scrolled = (h.scrollTop || document.body.scrollTop);
+    var height = h.scrollHeight - h.clientHeight;
+    document.getElementById('progress').style.width = (height > 0 ? (scrolled / height) * 100 : 0) + '%';
+    // back to top
+    document.getElementById('backTop').classList.toggle('show', scrolled > 600);
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  document.getElementById('backTop').addEventListener('click', function () {
+    window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
+  });
+
+  /* ---------- Nav filter ---------- */
+  var search = document.getElementById('navSearch');
+  search.addEventListener('input', function () {
+    var q = search.value.trim().toLowerCase();
+    navLinks.forEach(function (a) {
+      var match = a.textContent.toLowerCase().indexOf(q) !== -1;
+      a.classList.toggle('hidden', q !== '' && !match);
+    });
+  });
+})();
+</script>
+</body>
+</html>
